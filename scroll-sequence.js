@@ -11,7 +11,8 @@
   cursorLayer.setAttribute('aria-hidden', 'true');
   const context = cursorLayer.getContext('2d');
   const cursorShape = context && typeof Path2D === 'function' && new Path2D('M 1 1 L 2 18 L 6 14 L 9.5 21 L 13 19 L 9 12 L 15 11 Z');
-  const colors = ['#fff0d7', '#ffc29c', '#bce9bd', '#aed6ff', '#f5b7cb', '#f4df9d'];
+  const colors = ['#fff0d7', '#ffc29c', '#f4df9d', '#ffe3c4'];
+  const copper = '#e38b58';
   const targetSelector = [
     '#home h1', '.hero-art', '.project-conduit button', '#work h2', '#project-list', '.project-preview',
     '#signal h2', '.signal-layer', '#lab h2', '.lab-tabs', '.lab-viewport', '#about h2',
@@ -19,18 +20,20 @@
     '.rhythm-panel', '#contact h2', '.contact-link'
   ].join(',');
   const workers = [...document.querySelectorAll(targetSelector)].map((node, index) => ({
-    node, index, color: colors[index % colors.length], progress: -1, rect: null
+    node, index, color: colors[index % colors.length], state: 'waiting', progress: -1, start: 0, duration: 0, tilt: 0, trail: []
   }));
   const signalWorkerStart = workers.findIndex(({node}) => node.classList.contains('signal-layer'));
-  for (const {node} of workers) {
-    node.classList.add('construction-target');
-    for (const path of node.querySelectorAll(':scope.signal-layer > .signal-trace')) {
+  for (const worker of workers) {
+    worker.node.classList.add('construction-target');
+    for (const path of worker.node.querySelectorAll(':scope.signal-layer > .signal-trace')) {
       path.setAttribute('pathLength', '1');
     }
+    setProgress(worker, 0);
   }
   let targetsDirty = true;
   let cursorFrame = 0;
-  let lastCursorPaint = -Infinity;
+  let nextStart = 0;
+  let painted = false;
   let cursorWidth = 0;
   let cursorHeight = 0;
   let pixelRatio = 0;
@@ -40,6 +43,8 @@
   let enabled = false;
   sequence.classList.add('has-signal-layout');
   const clamp = value => Math.max(0, Math.min(1, value));
+  const easeOut = value => 1 - (1 - value) ** 3;
+  const easeInOut = value => value < .5 ? 4 * value ** 3 : 1 - (2 - 2 * value) ** 3 / 2;
 
   function paint() {
     frame = 0;
@@ -65,15 +70,30 @@
     context.scale(size, size);
     context.globalAlpha = opacity;
     context.fillStyle = color;
+    context.strokeStyle = '#191a17';
+    context.lineWidth = 1.5;
+    context.lineJoin = 'round';
     context.fill(cursorShape);
     context.stroke(cursorShape);
     context.restore();
   }
 
+  function setProgress(worker, value) {
+    const progress = Math.round(value * 1000) / 1000;
+    if (progress === worker.progress) return;
+    worker.progress = progress;
+    worker.node.style.setProperty('--construction-progress', progress);
+    worker.node.toggleAttribute('data-building', progress < 1);
+  }
+
+  function finish(worker) {
+    worker.state = 'built';
+    worker.trail.length = 0;
+    setProgress(worker, 1);
+  }
+
   function paintCursors(now) {
     cursorFrame = requestAnimationFrame(paintCursors);
-    if (now - lastCursorPaint < 30) return;
-    lastCursorPaint = now;
     const width = document.documentElement.clientWidth;
     const height = innerHeight;
     const ratio = Math.min(devicePixelRatio || 1, 1.5);
@@ -85,113 +105,129 @@
       cursorLayer.height = Math.round(height * ratio);
       targetsDirty = true;
     }
-    if (targetsDirty) measureWorkers(height, width);
-    const time = now / 1000;
-    const scroll = scrollY;
+    if (targetsDirty) measureWorkers(height);
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    context.clearRect(0, 0, width, height);
-    context.lineWidth = 1.5;
-    context.lineJoin = 'round';
-    context.strokeStyle = '#191a17';
-    const compact = width < 760;
-    const count = workers.length;
-    const distance = height + 100;
-    for (let i = 0; i < count; i++) {
-      const worker = workers[i];
-      if (worker.rect) {
-        paintConstruction(worker);
-        continue;
-      }
-      const phase = i * 2.399963;
-      const pace = .42 + (i % 7) * .12;
-      const track = (i * 37 % 101) / 101;
-      const amplitude = Math.min(width * .085, 84);
-      const sway = scroll * .003 + phase + time * (.85 + (i % 5) * .27);
-      const x = width * (.085 + track * .83) + Math.sin(sway) * amplitude;
-      const speed = (20 + (i % 6) * 14) * (i % 3 === 0 ? -1 : 1);
-      const offset = (i * 53 % count + .5) / count * distance - scroll * pace - time * speed;
-      const y = ((offset % distance) + distance) % distance - 50;
-      const edge = Math.max(0, Math.min(1, (y + 8) / 52, (height + 8 - y) / 52));
-      const size = (.67 + (i % 5) * .14) * (compact ? .85 : 1);
-      const rotation = Math.cos(sway) * .24;
-      const opacity = edge * (.51 + (i % 4) * .12);
-      const color = worker.color;
-      if (i % 4 === 0 && opacity > .1) {
-        for (let trail = 3; trail >= 1; trail--) {
-          const age = trail * .075;
-          const priorX = x + (Math.sin(sway - age * (.85 + (i % 5) * .27)) - Math.sin(sway)) * amplitude;
-          drawArrow(priorX, y + speed * age, size, rotation, color, opacity * (.27 - trail * .065));
+    if (painted) context.clearRect(0, 0, width, height);
+    painted = false;
+    const limit = width < 760 ? 3 : 5;
+    let busy = workers.filter(worker => worker.state === 'building').length;
+    for (const worker of workers) {
+      if (worker.state === 'queued' && busy < limit) {
+        const rect = worker.node.getBoundingClientRect();
+        if (rect.bottom < 0) {
+          finish(worker);
+          continue;
         }
+        if (rect.top > height) continue;
+        busy++;
+        worker.state = 'building';
+        worker.start = Math.max(now, nextStart);
+        worker.duration = 1250 + Math.min(650, rect.width * .6);
+        nextStart = worker.start + 170;
       }
-      drawArrow(x, y, size, rotation, color, opacity);
+      if (worker.state === 'building' && paintConstruction(worker, now, width, height)) painted = true;
     }
   }
 
-  function measureWorkers(height, width) {
+  function measureWorkers(height) {
     targetsDirty = false;
-    const updates = [];
-    const distanceToEnd = Math.max(0, document.documentElement.scrollHeight - height - scrollY);
+    const reach = document.documentElement.scrollHeight - height - scrollY < 4 ? height : height * .86;
     for (const worker of workers) {
+      if (worker.state !== 'waiting') continue;
       const {node, index} = worker;
       const rect = node.getBoundingClientRect();
-      const delay = (index % 4) * .046;
-      const start = height * (.91 - delay);
-      const span = Math.max(height * .2, Math.min(height * .48, start - rect.top + distanceToEnd));
-      const phase = node.classList.contains('signal-layer')
-        ? (lastProgress - .14 - (index - signalWorkerStart) * .12) / .43
-        : (start - rect.top) / span;
-      const progress = Math.round(clamp((phase - .22) / .60) * 1000) / 1000;
-      if (worker.progress !== progress) updates.push([worker, progress]);
-      const left = Math.max(9, rect.left - 5);
-      const right = Math.min(width - 23, rect.right + 5);
-      const top = Math.max(width <= 760 ? 75 : 96, rect.top - 5);
-      const bottom = Math.min(height - 12, rect.bottom + 5);
-      worker.rect = phase > 0 && phase < 1 && right > left + 12 && bottom > top + 12
-        ? {left, right, top, bottom, phase}
-        : null;
-    }
-    for (const [worker, progress] of updates) {
-      worker.progress = progress;
-      worker.node.style.setProperty('--construction-progress', progress);
+      if (rect.bottom < 0 || !rect.width) finish(worker);
+      else if (node.classList.contains('signal-layer')
+        ? lastProgress > .12 + (index - signalWorkerStart) * .16
+        : rect.top < reach) worker.state = 'queued';
     }
   }
 
-  function paintConstruction({rect, color, index}) {
-    const {left, right, top, bottom, phase} = rect;
-    const opacity = clamp(phase * 8) * clamp((1 - phase) * 6);
-    const draw = clamp((phase - .22) / .60);
-    const approach = clamp(phase / .22);
-    const depart = clamp((phase - .82) / .18);
-    const width = right - left;
-    const height = bottom - top;
-    const lengths = [width, height, width, height];
-    const corners = [[left, top], [right, top], [right, bottom], [left, bottom], [left, top]];
-    let remaining = draw * (width + height) * 2;
-    let x = left;
-    let y = top;
-    context.save();
-    context.globalAlpha = opacity * (1 - depart) * .78;
-    context.lineWidth = 1.4;
-    context.strokeStyle = '#78b8f4';
-    context.fillStyle = color;
-    context.beginPath();
-    context.moveTo(x, y);
-    for (let side = 0; side < lengths.length && remaining > 0; side++) {
-      const fraction = Math.min(1, remaining / lengths[side]);
-      const [fromX, fromY] = corners[side];
-      const [toX, toY] = corners[side + 1];
-      x = fromX + (toX - fromX) * fraction;
-      y = fromY + (toY - fromY) * fraction;
-      context.lineTo(x, y);
-      context.fillRect(fromX - 2, fromY - 2, 4, 4);
-      remaining -= lengths[side];
+  function paintConstruction(worker, now, viewWidth, viewHeight) {
+    const elapsed = (now - worker.start) / worker.duration;
+    if (elapsed < 0) return false;
+    if (elapsed >= 1) {
+      finish(worker);
+      return false;
     }
-    context.stroke();
+    const rect = worker.node.getBoundingClientRect();
+    const {left, right} = rect;
+    const top = Math.max(viewWidth <= 760 ? 75 : 96, rect.top);
+    const bottom = Math.max(top, Math.min(viewHeight - 8, rect.bottom));
+    const arrive = easeOut(clamp(elapsed / .22));
+    const drop = clamp((elapsed - .22) / .08);
+    const sweep = easeInOut(clamp((elapsed - .22) / .6));
+    const follow = easeInOut(clamp((elapsed - .3) / .52));
+    const leave = clamp((elapsed - .82) / .18);
+    const scan = left + (right - left) * sweep;
+    const scanBottom = left + (right - left) * follow;
+    setProgress(worker, sweep);
+
+    context.save();
+    context.globalAlpha = (1 - leave) * .85;
+    context.strokeStyle = copper;
+    context.fillStyle = copper;
+    context.lineWidth = 1.3;
+    context.lineCap = 'round';
+    if (drop > 0) {
+      context.beginPath();
+      context.moveTo(left, top);
+      context.lineTo(scan, top);
+      context.moveTo(left, top);
+      context.lineTo(left, top + (bottom - top) * easeOut(drop));
+      if (follow > 0) {
+        context.moveTo(left, bottom);
+        context.lineTo(scanBottom, bottom);
+      }
+      context.stroke();
+      context.globalAlpha *= .55;
+      context.beginPath();
+      context.moveTo(scan, top);
+      context.lineTo(scanBottom, top + (bottom - top) * easeOut(drop));
+      context.stroke();
+      context.globalAlpha /= .55;
+      context.fillRect(left - 2, top - 2, 4, 4);
+      if (drop === 1) context.fillRect(left - 2, bottom - 2, 4, 4);
+      if (sweep > .995) context.fillRect(right - 2, top - 2, 4, 4);
+      if (follow > .995) context.fillRect(right - 2, bottom - 2, 4, 4);
+    }
+    const pulse = clamp((elapsed - .21) / .16);
+    if (pulse > 0 && pulse < 1) {
+      context.globalAlpha = (1 - pulse) * .8;
+      context.beginPath();
+      context.arc(left, top, 4 + pulse * 18, 0, Math.PI * 2);
+      context.stroke();
+    }
+
+    let x;
+    let y;
+    if (elapsed < .22) {
+      const rest = 1 - arrive;
+      x = rest * rest * (left - 170) + 2 * rest * arrive * (left - 60) + arrive * arrive * left;
+      y = rest * rest * (top - 90) + 2 * rest * arrive * (top + 6) + arrive * arrive * top;
+    } else {
+      x = scan + 120 * leave * leave;
+      y = top + Math.sin(sweep * Math.PI) * Math.min((bottom - top) * .35, 22) + 70 * leave * leave;
+    }
+    const alpha = clamp(elapsed / .08) * (1 - leave);
+    const trail = worker.trail;
+    const lastX = trail.length ? left + trail[trail.length - 3] : x;
+    trail.push(x - left, y - rect.top, now);
+    while (trail.length > 6 && now - trail[2] > 280) trail.splice(0, 3);
+    for (let i = 3; i < trail.length; i += 3) {
+      const life = 1 - (now - trail[i + 2]) / 280;
+      context.globalAlpha = life * .7 * alpha;
+      context.lineWidth = .6 + life * 2.2;
+      context.beginPath();
+      context.moveTo(left + trail[i - 3], rect.top + trail[i - 2]);
+      context.lineTo(left + trail[i], rect.top + trail[i + 1]);
+      context.stroke();
+    }
     context.restore();
-    const approachOffset = (1 - approach) ** 2;
-    x += (index % 2 === 0 ? 75 : -65) * approachOffset - depart * 40;
-    y -= 58 * approachOffset - depart * 44;
-    drawArrow(x, y, 1.12, depart * .35, color, opacity);
+    worker.tilt += (Math.max(-.4, Math.min(.4, (x - lastX) * .03)) - worker.tilt) * .2;
+    const press = 1.05 - .14 * Math.exp(-(((elapsed - .22) / .035) ** 2));
+    drawArrow(x, y, press * (viewWidth < 760 ? .85 : 1), worker.tilt, worker.color, alpha);
+    return true;
   }
 
   function stopCursors() {
